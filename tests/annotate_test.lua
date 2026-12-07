@@ -74,6 +74,9 @@ eq("format aligns two-digit numbers", M.format(many, false):match("10%. > q10\n 
 local chunk, err = (loadstring or load)(M._watcher, "=watcher")
 eq("watcher compiles", chunk ~= nil, true)
 if err then print(err) end
+local ui, uerr = (loadstring or load)(M._nvim_ui, "=nvim_ui")
+eq("nvim editor script compiles", ui ~= nil, true)
+if uerr then print(uerr) end
 
 print(("%d passed, %d failed"):format(passed, failed))
 if failed > 0 then

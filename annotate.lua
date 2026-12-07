@@ -35,6 +35,7 @@ M.defaults = {
   copy_on_stop = true,   -- stopping copies the notes and clears the list; false keeps them
   input = "popup",       -- how annotate mode takes notes: "popup" (the palette) or "editor"
   editor = nil,          -- "nvim", or an argv like { "vim", "-u", "NONE" }; default $VISUAL, $EDITOR, nvim, vim, nano
+  editor_ui = true,      -- nvim: run --clean with a minimal look and the quote read-only; false uses your config
   rex = nil,             -- path to the rex binary, if it isn't found on its own
 }
 
@@ -250,6 +251,92 @@ local LABEL = "annotate"
 local DISPLAY = { "/bin/sh", "-c",
   "stty raw -echo isig opost onlcr intr '^M' quit '^C'; printf '\\033[2mstarting annotate mode…\\033[0m'; exec cat" }
 
+local NVIM_UI = [==[
+-- rex-annotate's note editor for Neovim, run with `nvim --clean -S <this> <note file>`.
+-- The note file holds only the note. The selection is read from
+-- <note file>.quote and drawn above line 1 as virtual lines: always in view
+-- at the top, never part of the text, so it can't be edited or deleted.
+local o = vim.opt
+o.number, o.relativenumber, o.cursorline = false, false, false
+o.signcolumn, o.foldcolumn, o.statuscolumn = "no", "0", ""
+o.laststatus, o.showtabline, o.ruler, o.showcmd, o.showmode = 0, 0, false, false, false
+o.fillchars = { eob = " " }
+o.wrap, o.linebreak, o.breakindent = true, true, true
+o.swapfile, o.undofile, o.shada = false, false, ""
+o.mouse = "a"
+o.shortmess:append("IFWcs")
+o.termguicolors = true
+
+local file = vim.api.nvim_buf_get_name(0)
+local f = io.open(file .. ".quote")
+local quote = f and f:read("*a") or ""
+if f then f:close() end
+
+-- Word-wrap one line to width display cells, keeping its indent.
+local function wrap(line, width, out)
+  local indent = line:match("^%s*")
+  local cur = ""
+  for word in line:gmatch("%S+") do
+    while vim.fn.strdisplaywidth(indent .. word) > width do -- a word wider than the window
+      local cut = vim.fn.strcharpart(word, 0, width - vim.fn.strdisplaywidth(indent))
+      if cur ~= "" then out[#out + 1] = indent .. cur; cur = "" end
+      out[#out + 1] = indent .. cut
+      word = vim.fn.strcharpart(word, vim.fn.strchars(cut))
+    end
+    local next = cur == "" and word or (cur .. " " .. word)
+    if cur ~= "" and vim.fn.strdisplaywidth(indent .. next) > width then
+      out[#out + 1] = indent .. cur
+      cur = word
+    else
+      cur = next
+    end
+  end
+  out[#out + 1] = indent .. cur
+end
+
+local ns = vim.api.nvim_create_namespace("rex_annotate")
+local mark, virt
+local function place()
+  mark = vim.api.nvim_buf_set_extmark(0, ns, 0, 0, { id = mark, virt_lines = virt, virt_lines_above = true })
+end
+local function draw()
+  local width = math.max(10, vim.api.nvim_win_get_width(0) - 3)
+  local lines = {}
+  for _, line in ipairs(vim.split(quote, "\n", { plain = true })) do wrap(line, width, lines) end
+  local max = math.max(3, vim.o.lines - 8)
+  virt = {}
+  for i, l in ipairs(lines) do
+    if i > max then
+      virt[#virt + 1] = { { "  … " .. (#lines - max) .. " more lines", "Comment" } }
+      break
+    end
+    virt[#virt + 1] = { { "▎ ", "Special" }, { l, "Comment" } }
+  end
+  virt[#virt + 1] = { { "" } }
+  place()
+  vim.fn.winrestview({ topline = 1, topfill = #virt })
+end
+
+local function hint()
+  vim.api.nvim_echo({ { "ctrl-s or :wq adds the note  ·  :q! skips it", "Comment" } }, false, {})
+end
+
+for _, mode in ipairs({ "n", "i" }) do
+  vim.keymap.set(mode, "<C-s>", "<Cmd>wq<CR>")
+end
+vim.api.nvim_create_autocmd("VimResized", { callback = function() draw() end })
+-- a line opened above the first one would carry the quote down with it
+vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { callback = function()
+  local pos = vim.api.nvim_buf_get_extmark_by_id(0, ns, mark, {})
+  if pos[1] ~= 0 then place() end
+end })
+draw()
+vim.cmd.startinsert()
+vim.schedule(hint)
+]==]
+local NVIM_UI_PATH = DIR .. "/rex-annotate-nvim.lua"
+M._nvim_ui = NVIM_UI
+
 local WATCHER = "local H = (function()\n" .. SHARED .. "\nend)()\n" .. [==[
 -- Started by the server, so there's no REX_BLOCK: block calls name the session.
 local A = rex.args
@@ -416,6 +503,28 @@ local function start_popup(item)
   return true
 end
 
+local function open_editor(item, file, argv, comments)
+  local r, err = rex.session.new_layer{
+    session_id = item.session,
+    bounds = { 0.12, 0.08, 0.76, 0.84 },
+    focus = true,
+    layout = { block = {
+      flavor = "com.superlogical.terminal.shell",
+      label = "annotate note",
+      options = { shell = "none", command = argv },
+    } },
+  }
+  if not (r and r.block_ids and r.block_ids[1]) then
+    log("can't open the editor:", err)
+    os.remove(file)
+    os.remove(file .. ".quote")
+    return false
+  end
+  log("editor started", r.block_ids[1])
+  inflight = { kind = "editor", block = r.block_ids[1], session = item.session, file = file, comments = comments }
+  return true
+end
+
 -- The note file: the selection as # lines, then a blank line, then the line
 -- the cursor starts on. # lines are dropped when it's read back (like a git
 -- commit message).
@@ -426,6 +535,12 @@ local function start_editor(item)
   if not f then
     log("can't write", file)
     return false
+  end
+  if A.nvim_ui then -- the note file starts empty; the editor shows the quote
+    f:close()
+    local q = io.open(file .. ".quote", "w")
+    if q then q:write(H.sanitize(item.text)); q:close() end
+    return open_editor(item, file, { A.editor[1], "--clean", "-S", A.nvim_ui, file }, false)
   end
   local body = { "# Write your note below. Save and quit to add it; quit without writing to skip.", "#" }
   local lines = H.lines(H.sanitize(item.text))
@@ -447,25 +562,9 @@ local function start_editor(item)
   local name = A.editor_name or ""
   if name == "nvim" or name == "vim" or name == "vi" or name == "nano" then argv[#argv + 1] = "+" .. #body end
   argv[#argv + 1] = file
-  local r, err = rex.session.new_layer{
-    session_id = item.session,
-    bounds = { 0.12, 0.08, 0.76, 0.84 },
-    focus = true,
-    layout = { block = {
-      flavor = "com.superlogical.terminal.shell",
-      label = "annotate note",
-      options = { shell = "none", command = argv },
-    } },
-  }
-  if not (r and r.block_ids and r.block_ids[1]) then
-    log("can't open the editor:", err)
-    os.remove(file)
-    return false
-  end
-  log("editor started", r.block_ids[1])
-  inflight = { kind = "editor", block = r.block_ids[1], session = item.session, file = file }
-  return true
+  return open_editor(item, file, argv, true)
 end
+
 
 local function popup_done()
   local r = inflight.h:wait(1)
@@ -482,9 +581,10 @@ local function editor_done()
   local file = inflight.file
   local raw = read(file) or ""
   os.remove(file)
+  os.remove(file .. ".quote")
   local keep = {}
   for _, l in ipairs(H.lines(raw)) do
-    if not l:match("^#") then keep[#keep + 1] = l end
+    if not (inflight.comments and l:match("^#")) then keep[#keep + 1] = l end
   end
   local note = table.concat(keep, "\n")
   log("editor finished", #note .. " bytes")
@@ -918,6 +1018,12 @@ function M.setup(opts)
       local bin = rex_bin(opts.rex) -- before the split, so a missing rex leaves no empty panel
       if args and args.input then set_input(args.input) end
       local editor, editor_name = resolve_editor(opts.editor)
+      -- nvim gets a clean, minimal setup with the quote drawn read-only
+      local nvim_ui = nil
+      if editor_name == "nvim" and type(opts.editor) ~= "table" and opts.editor_ui ~= false then
+        write_file(NVIM_UI_PATH, NVIM_UI)
+        nvim_ui = NVIM_UI_PATH
+      end
       local split, err = rex.session.new_split{
         anchor_id = ctx.block_id,
         direction = "horizontal",
@@ -938,7 +1044,7 @@ function M.setup(opts)
         state = STATE, mode = MODE, log = DIR .. "/rex-annotate.log", token = token, rex = bin, copy = copy_on_stop,
         session_id = ctx.session_id, panel = split.block_ids[1], hint = table.concat(hint, " · "),
         prefs = PREFS, input = current_input(), editor = editor, editor_name = editor_name,
-        note_dir = DIR, remote = ctx.server ~= nil, input_key = keys.input or nil,
+        note_dir = DIR, nvim_ui = nvim_ui, remote = ctx.server ~= nil, input_key = keys.input or nil,
       })
       local argv = { bin }
       if ctx.server then argv[#argv + 1] = "-S"; argv[#argv + 1] = ctx.server end
