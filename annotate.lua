@@ -26,12 +26,15 @@ M.defaults = {
     review = "cmd+shift+r",     -- review / drop annotations
     edit = false,               -- change or delete one annotation
     undo = false,               -- drop the newest annotation
+    input = "cmd+shift+e",      -- switch annotate mode between the popup and the editor
   },
   verdicts = { "yes", "no", "explain this to me", "not sure" },
   header = "Annotations on the output above:", -- first line of the paste; false for none
   format = nil,          -- function(items) -> string, to write the paste yourself
   paste_on_stop = false, -- stopping with the mode key also pastes into the focused pane
   copy_on_stop = true,   -- stopping copies the notes and clears the list; false keeps them
+  input = "popup",       -- how annotate mode takes notes: "popup" (the palette) or "editor"
+  editor = nil,          -- "nvim", or an argv like { "vim", "-u", "NONE" }; default $VISUAL, $EDITOR, nvim, vim, nano
   rex = nil,             -- path to the rex binary, if it isn't found on its own
 }
 
@@ -146,6 +149,7 @@ end
 local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
 local STATE = DIR .. "/rex-annotate.json"
 local MODE = DIR .. "/rex-annotate.mode.json" -- which panel and watcher own annotate mode
+local PREFS = DIR .. "/rex-annotate.prefs.json" -- popup or editor, kept across reloads
 
 local function read_json(path)
   local f = io.open(path)
@@ -250,10 +254,13 @@ local WATCHER = "local H = (function()\n" .. SHARED .. "\nend)()\n" .. [==[
 -- Started by the server, so there's no REX_BLOCK: block calls name the session.
 local A = rex.args
 local SESSION, PANEL, TOKEN, REX = A.session_id, A.panel, A.token, A.rex
-local queue, inflight, current = {}, nil, nil
+local queue = {}      -- selections waiting for a note: { text, session }
+local inflight        -- the note being taken: { kind = "popup", h, item } or { kind = "editor", block, session, file }
+local current         -- its selection, shown in full in the panel
 local last, shown, done = nil, false, false
 local prev, prev_at = nil, 0
-local hold_until = 0 -- after a busy palette, wait before asking again
+local hold_until = 0  -- after a busy palette, wait before asking again
+local notes = 0
 
 local function read(path)
   local f = io.open(path)
@@ -263,8 +270,8 @@ local function read(path)
   return s
 end
 
--- A short log of what the watcher saw and what each prompt returned, for
--- when annotate mode misbehaves: rex-annotate.log next to the list.
+-- A short log of what the watcher saw and what each note returned, for when
+-- annotate mode misbehaves: rex-annotate.log next to the list.
 local logf = io.open(A.log, "w")
 local function log(...)
   if not logf then return end
@@ -283,16 +290,26 @@ end
 local function ownership()
   local ok, m = pcall(rex.json.decode, read(A.mode) or "")
   if not (ok and type(m) == "table" and m.token == TOKEN) then return "gone" end
-  return m.stop and "stop" or "mine"
+  if m.stop then return "stop" end
+  return "mine"
 end
 
-local function panel_alive()
-  local r = rex.session.list_blocks{ session_id = SESSION }
-  if not r then return true end -- can't tell; the next draw will
+local function block_alive(session, block)
+  local r = rex.session.list_blocks{ session_id = session }
+  if not r then return true end -- can't tell; a later check will
   for _, b in ipairs(r.blocks or {}) do
-    if b.block_id == PANEL then return true end
+    if b.block_id == block then return true end
   end
   return false
+end
+
+-- "popup" or "editor". The editor needs the note file on this machine, so a
+-- panel on a remote server always uses the popup.
+local function input_mode()
+  if A.remote or not A.editor then return "popup" end
+  local ok, p = pcall(rex.json.decode, read(A.prefs) or "")
+  if ok and type(p) == "table" and (p.input == "editor" or p.input == "popup") then return p.input end
+  return A.input
 end
 
 local function stop(copy)
@@ -321,23 +338,31 @@ local function render(force)
   local raw = read(A.state) or "[]"
   local r = rex.block.call(T, "size", { session_id = SESSION, block_id = PANEL })
   local cols, rows = (r and r.columns) or 80, (r and r.rows) or 24
-  local key = table.concat({ raw, current or "", #queue, cols, rows }, "\0")
+  local mode = input_mode()
+  local key = table.concat({ raw, current or "", #queue, cols, rows, mode }, "\0")
   if key == last and not force then return end
   local ok, items = pcall(rex.json.decode, raw)
   if not ok or type(items) ~= "table" then items = {} end
 
   local pending = #items .. " pending"
   if #queue > 0 then pending = pending .. ", " .. #queue .. " waiting for a note" end
+  local input = "notes in the popup"
+  if mode == "editor" then input = "notes in " .. A.editor_name end
+  if A.input_key then input = input .. " · " .. A.input_key .. " switch" end
+  if A.remote then input = "notes in the popup (remote pane)" end
   local out = {
     "\27[1;30;43m ● ANNOTATE MODE \27[0m",
     "\27[2mselect text anywhere to annotate\27[0m",
     "\27[2m" .. H.clip(A.hint, cols) .. "\27[0m",
+    "\27[2m" .. H.clip(input, cols) .. "\27[0m",
     "",
     pending,
     "",
   }
-  if current then -- the selection the prompt is asking about
-    out[#out + 1] = "\27[1;33mnow annotating:\27[0m"
+  if current then -- the selection being annotated
+    local title = "now annotating:"
+    if inflight and inflight.kind == "editor" then title = "now annotating, in the editor:" end
+    out[#out + 1] = "\27[1;33m" .. title .. "\27[0m"
     for _, l in ipairs(quoted(H.sanitize(current), cols, math.max(3, rows - #out - 6))) do out[#out + 1] = l end
     out[#out + 1] = ""
   end
@@ -372,34 +397,110 @@ local function render(force)
   shown, last = true, key
 end
 
--- One prompt at a time. The add runs in the background so this script keeps
--- drawing, and keeps hearing the panel close, while the prompt is open.
-local function next_prompt()
-  if inflight or done or #queue == 0 or os.time() < hold_until then return end
-  current = table.remove(queue, 1)
-  local h, err = rex.exec.start({ REX, "do", "annotate_add", "--args", "-", "--json" },
-    -- detach: a process started in an event handler is killed (SIGTERM) when
-    -- the handler returns, which would close the prompt before it opens.
-    { stdin = rex.json.encode({ quote = current }), detach = true })
-  if not h then
-    rex.log("error", "annotate: can't run annotate_add: " .. tostring(err))
-    current = nil
-    return
-  end
-  log("add started", #current .. " bytes")
-  inflight = h
-  render(true)
+-- Hands a selection to annotate_add. With a note it just saves; without one
+-- the action asks in the popup. detach: a process started in an event handler
+-- is killed (SIGTERM) when the handler returns.
+local function add(args)
+  return rex.exec.start({ REX, "do", "annotate_add", "--args", "-", "--json" },
+    { stdin = rex.json.encode(args), detach = true })
 end
 
-local function prompt_done()
-  local r = inflight:wait(1)
-  log("add finished", "code=" .. tostring(r and r.code), "stdout=" .. tostring(r and r.stdout), "stderr=" .. tostring(r and r.stderr))
+local function start_popup(item)
+  local h, err = add({ quote = item.text })
+  if not h then
+    log("can't run annotate_add:", err)
+    return false
+  end
+  log("popup started", #item.text .. " bytes")
+  inflight = { kind = "popup", h = h, item = item }
+  return true
+end
+
+-- The note file: a blank line to write on, then the selection as # lines,
+-- which are dropped when it's read back (like a git commit message).
+local function start_editor(item)
+  notes = notes + 1
+  local file = A.note_dir .. "/rex-annotate-note-" .. notes .. ".txt"
+  local f = io.open(file, "w")
+  if not f then
+    log("can't write", file)
+    return false
+  end
+  local body = {
+    "",
+    "# Write your note above. Lines starting with # are dropped.",
+    "# Save and quit to add it. Quit without writing anything to skip this selection.",
+    "#",
+  }
+  local lines = H.lines(H.sanitize(item.text))
+  for i, l in ipairs(lines) do
+    if i > 200 then
+      body[#body + 1] = "# > … " .. (#lines - 200) .. " more lines"
+      break
+    end
+    body[#body + 1] = "# > " .. l
+  end
+  f:write(table.concat(body, "\n"), "\n")
+  f:close()
+
+  local argv = {}
+  for _, a in ipairs(A.editor) do argv[#argv + 1] = a end
+  argv[#argv + 1] = file
+  local r, err = rex.session.new_layer{
+    session_id = item.session,
+    bounds = { 0.12, 0.08, 0.76, 0.84 },
+    focus = true,
+    layout = { block = {
+      flavor = "com.superlogical.terminal.shell",
+      label = "annotate note",
+      options = { shell = "none", command = argv },
+    } },
+  }
+  if not (r and r.block_ids and r.block_ids[1]) then
+    log("can't open the editor:", err)
+    os.remove(file)
+    return false
+  end
+  log("editor started", r.block_ids[1])
+  inflight = { kind = "editor", block = r.block_ids[1], session = item.session, file = file }
+  return true
+end
+
+local function popup_done()
+  local r = inflight.h:wait(1)
+  log("popup finished", "code=" .. tostring(r and r.code), "stdout=" .. tostring(r and r.stdout), "stderr=" .. tostring(r and r.stderr))
   local ok, res = pcall(rex.json.decode, r and r.stdout or "")
   if ok and type(res) == "table" and res.status == "busy" then
-    table.insert(queue, 1, current) -- the palette was in use; ask again soon
+    table.insert(queue, 1, inflight.item) -- the palette was in use; ask again soon
     hold_until = os.time() + 2
   end
   inflight, current = nil, nil
+end
+
+local function editor_done()
+  local file = inflight.file
+  local raw = read(file) or ""
+  os.remove(file)
+  local keep = {}
+  for _, l in ipairs(H.lines(raw)) do
+    if not l:match("^#") then keep[#keep + 1] = l end
+  end
+  local note = table.concat(keep, "\n")
+  log("editor finished", #note .. " bytes")
+  if note:match("%S") then add({ quote = current, note = note }) end
+  inflight, current = nil, nil
+end
+
+-- One note at a time; the rest wait in the queue.
+local function next_note()
+  if inflight or done or #queue == 0 or os.time() < hold_until then return end
+  local item = table.remove(queue, 1)
+  current = item.text
+  local ok = false
+  if input_mode() == "editor" then ok = start_editor(item) end
+  if not ok then ok = start_popup(item) end -- the editor failed: fall back
+  if not ok then current = nil end
+  render(true)
 end
 
 local ticks = 0
@@ -408,16 +509,23 @@ local function tick()
   ticks = ticks + 1
   local own = ownership()
   if own ~= "mine" then return stop(own == "stop" and A.copy) end
-  if ticks % 4 == 0 and not panel_alive() then return stop(A.copy) end
-  if inflight and not inflight:running() then
-    prompt_done()
+  if ticks % 4 == 0 and not block_alive(SESSION, PANEL) then return stop(A.copy) end
+  if inflight and inflight.kind == "popup" and not inflight.h:running() then popup_done() end
+  -- the editor's exit is heard below; this catches a layer closed some other way
+  if inflight and inflight.kind == "editor" and ticks % 4 == 0 and not block_alive(inflight.session, inflight.block) then
+    editor_done()
   end
-  next_prompt()
+  next_note()
   render(false)
 end
 
 rex.on("terminal.child_exited", function(ctx)
-  if ctx.block_id == PANEL then stop(A.copy) end
+  if ctx.block_id == PANEL then return stop(A.copy) end
+  if inflight and inflight.kind == "editor" and ctx.block_id == inflight.block then
+    editor_done()
+    next_note()
+    render(true)
+  end
 end)
 
 -- Rex's own mouse selection sends selection_copied. TUIs that handle the
@@ -426,6 +534,7 @@ local function on_copy(method)
   return function(ctx, ev)
     log("event", method, ctx.block_id, "text=" .. tostring(ev.text and #ev.text), "id=" .. tostring(ev.id))
     if done or ctx.block_id == PANEL then return end
+    if inflight and inflight.kind == "editor" and ctx.block_id == inflight.block then return end
     local text = ev.text
     if not text and ev.id then -- large copies come in two steps
       local r = rex.block.call(T, method, { session_id = ctx.session_id, block_id = ctx.block_id, id = ev.id, max_bytes = 983040 })
@@ -435,8 +544,8 @@ local function on_copy(method)
     -- some programs copy the same text twice in a row
     if text == prev and os.time() - prev_at <= 1 then return end
     prev, prev_at = text, os.time()
-    queue[#queue + 1] = text
-    if inflight then render(true) else next_prompt() end
+    queue[#queue + 1] = { text = text, session = ctx.session_id or SESSION }
+    if inflight then render(true) else next_note() end
   end
 end
 rex.on("terminal.selection_copied", on_copy("blob_read"))
@@ -486,6 +595,66 @@ end
 -- Palette rows are one line: fold whitespace, let the palette clip.
 local function short(s) return (s:gsub("%s+", " ")) end
 
+-- Editors -----------------------------------------------------------------
+
+-- The server's PATH is minimal on macOS, so look in the usual places too.
+local function exists(path)
+  local f = io.open(path)
+  if f then f:close() end
+  return f ~= nil
+end
+
+local function find_program(name)
+  if name:sub(1, 1) == "/" then
+    if exists(name) then return name end
+    return nil
+  end
+  local dirs = {}
+  for dir in (os.getenv("PATH") or ""):gmatch("[^:]+") do dirs[#dirs + 1] = dir end
+  for _, dir in ipairs({ "/opt/homebrew/bin", "/usr/local/bin", (os.getenv("HOME") or "") .. "/.local/bin", "/usr/bin", "/bin" }) do
+    dirs[#dirs + 1] = dir
+  end
+  for _, dir in ipairs(dirs) do
+    if exists(dir .. "/" .. name) then return dir .. "/" .. name end
+  end
+end
+
+-- The editor's argv (the note file goes last) and its name, or nil. A table
+-- is used as given; a string or $VISUAL / $EDITOR may carry arguments.
+local function resolve_editor(spec)
+  local candidates = {}
+  if type(spec) == "table" then
+    candidates[1] = spec
+  else
+    local names = {}
+    if type(spec) == "string" then
+      names[1] = spec
+    else
+      for _, var in ipairs({ "VISUAL", "EDITOR" }) do
+        local v = os.getenv(var)
+        if v and v ~= "" then names[#names + 1] = v end
+      end
+      for _, v in ipairs({ "nvim", "vim", "nano" }) do names[#names + 1] = v end
+    end
+    for _, name in ipairs(names) do
+      local words = {}
+      for w in name:gmatch("%S+") do words[#words + 1] = w end
+      if #words > 0 then candidates[#candidates + 1] = words end
+    end
+  end
+  for _, words in ipairs(candidates) do
+    local bin = find_program(words[1])
+    if bin then
+      local argv = { bin }
+      for i = 2, #words do argv[#argv + 1] = words[i] end
+      local base = bin:match("[^/]+$")
+      -- start typing on the blank first line
+      if #words == 1 and (base == "nvim" or base == "vim" or base == "vi") then argv[#argv + 1] = "+startinsert" end
+      return argv, base
+    end
+  end
+end
+
 local function merge_keys(opts)
   local keys = {}
   for name, key in pairs(M.defaults.keys) do keys[name] = key end
@@ -509,6 +678,20 @@ function M.setup(opts)
   local header = opts.header
   if header == nil then header = M.defaults.header end
   local copy_on_stop = opts.copy_on_stop ~= false
+  local default_input = opts.input or M.defaults.input
+  assert(default_input == "popup" or default_input == "editor", "annotate: input must be \"popup\" or \"editor\"")
+  local function current_input()
+    local p = read_json(PREFS)
+    if p and (p.input == "popup" or p.input == "editor") then return p.input end
+    return default_input
+  end
+  local function set_input(v)
+    if v ~= "popup" and v ~= "editor" then error("annotate: input must be \"popup\" or \"editor\"") end
+    if v == "editor" and not resolve_editor(opts.editor) then
+      error("annotate: no editor found, set setup{ editor = \"/path/to/nvim\" }")
+    end
+    write_file(PREFS, rex.json.encode({ input = v }))
+  end
   local function render_paste(items)
     if opts.format then return opts.format(items) end
     return M.format(items, header)
@@ -683,12 +866,36 @@ function M.setup(opts)
   }
 
   rex.action{
+    name = "annotate_input",
+    title = "Annotate: Switch Note Input (Popup / Editor)",
+    description = "Take annotate mode's notes in the palette popup, or in an editor in a floating window.",
+    category = "Annotate",
+    args = { input = "string?" },
+    run = function(ctx, args)
+      local v = args.input
+      if v == nil then
+        v = "editor"
+        if current_input() == "editor" then v = "popup" end
+      end
+      set_input(v)
+      return { input = v }
+    end,
+  }
+
+  rex.action{
     name = "annotate_mode",
     title = "Annotate: Toggle Annotate Mode",
     description = "While on, every mouse selection asks for a note.",
     category = "Annotate",
-    run = function(ctx)
+    -- input = "editor" or "popup" starts the mode with that input, or, when
+    -- the mode is on with the other input, switches to it.
+    args = { input = "string?" },
+    run = function(ctx, args)
       local panel, session = find_panel(ctx)
+      if panel and args and args.input and args.input ~= current_input() then
+        set_input(args.input)
+        return { mode = "on", input = args.input }
+      end
       if panel then
         if opts.paste_on_stop and ctx.block_id ~= panel and #load_items() > 0 then
           pcall(first_ok, WRITERS, { stdin = render_paste(load_items()) })
@@ -708,6 +915,8 @@ function M.setup(opts)
       end
       hint[#hint + 1] = copy_on_stop and "enter copy & stop" or "enter stop"
       local bin = rex_bin(opts.rex) -- before the split, so a missing rex leaves no empty panel
+      if args and args.input then set_input(args.input) end
+      local editor, editor_name = resolve_editor(opts.editor)
       local split, err = rex.session.new_split{
         anchor_id = ctx.block_id,
         direction = "horizontal",
@@ -727,6 +936,8 @@ function M.setup(opts)
       local args = rex.json.encode({
         state = STATE, mode = MODE, log = DIR .. "/rex-annotate.log", token = token, rex = bin, copy = copy_on_stop,
         session_id = ctx.session_id, panel = split.block_ids[1], hint = table.concat(hint, " · "),
+        prefs = PREFS, input = current_input(), editor = editor, editor_name = editor_name,
+        note_dir = DIR, remote = ctx.server ~= nil, input_key = keys.input or nil,
       })
       local argv = { bin }
       if ctx.server then argv[#argv + 1] = "-S"; argv[#argv + 1] = ctx.server end

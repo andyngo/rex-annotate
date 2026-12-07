@@ -52,10 +52,19 @@ rex config reload
 | `cmd+shift+enter` | Paste all annotations into the focused pane |
 | `cmd+shift+c` | Copy all annotations to the clipboard |
 | `cmd+shift+r` | Review the list, untick any to drop |
+| `cmd+shift+e` | Switch annotate mode between the popup and the editor |
 
 Also in the command palette, unbound by default: **Edit a Note** (change or delete one), **Drop Newest Note** (undo), and **Show What Would Be Pasted**.
 
 **Annotate mode:** press `cmd+shift+m`. An **ANNOTATE MODE** pane opens beside the current one and lists your annotations as you add them, newest at the bottom, trimmed to fit the pane. Select text in any pane, and the prompt opens as soon as you let go. While the prompt is open, the pane shows the selection. Select more text while a prompt is open and it waits its turn. Press **Enter** or **Ctrl-C** in the pane, or `cmd+shift+m` again, to copy every annotation to the clipboard and close it (set `copy_on_stop = false` to keep them pending instead). There is only ever one annotate pane: pressing the key in another session turns the existing one off.
+
+**Popup or editor:** annotate mode asks for each note in the palette popup: quick answers and one-line notes. For longer thoughts, press `cmd+shift+e` to switch to the editor. Each selection then opens your editor in a large floating window over your panes, with the selection quoted below a blank line. Write your note, save and quit, and it's added. Quit without writing anything to skip the selection. Press `cmd+shift+e` again to go back to the popup. Your choice is kept across reloads. The editor is `$VISUAL`, `$EDITOR`, `nvim`, `vim` or `nano`, whichever is found first, or set `editor`. Panes on a remote Rex server always use the popup, because the note file lives on this machine.
+
+To give the editor its own key, bind the mode action with an input:
+
+```lua
+rex.bind("cmd+shift+n", "annotate_mode", { input = "editor" })
+```
 
 Quotes are cleaned before they're stored: colors and other escape codes are dropped, trailing spaces are cut, and the indent every line shares is removed, so an agent's indented reply pastes flush left.
 
@@ -93,12 +102,15 @@ require("annotate").setup{
     review = "cmd+shift+r",
     edit = false,   -- change or delete one annotation
     undo = false,   -- drop the newest annotation
+    input = "cmd+shift+e", -- switch between the popup and the editor
   },
   verdicts = { "yes", "no", "explain this to me", "not sure" },
   header = "Annotations on the output above:", -- false for none
   format = nil,          -- function(items) -> string
   paste_on_stop = false, -- stopping with the mode key also pastes into the focused pane
   copy_on_stop = true,   -- stopping copies the notes and clears the list
+  input = "popup",       -- or "editor"
+  editor = nil,          -- "nvim", or an argv like { "vim", "-u", "NONE" }
   rex = nil,             -- path to the rex binary, if it isn't found on its own
 }
 ```
