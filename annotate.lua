@@ -263,6 +263,17 @@ local function read(path)
   return s
 end
 
+-- A short log of what the watcher saw and what each prompt returned, for
+-- when annotate mode misbehaves: rex-annotate.log next to the list.
+local logf = io.open(A.log, "w")
+local function log(...)
+  if not logf then return end
+  local parts = { os.date("%H:%M:%S") }
+  for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
+  logf:write(table.concat(parts, " "), "\n")
+  logf:flush()
+end
+
 local function draw(s)
   return rex.block.call(T, "write", { session_id = SESSION, block_id = PANEL, data = s })
 end
@@ -287,6 +298,7 @@ end
 local function stop(copy)
   if done then return end
   done = true
+  log("stop", "copy=" .. tostring(copy))
   if copy then rex.exec({ REX, "do", "annotate_copy" }) end
   if ownership() ~= "gone" then os.remove(A.mode) end
   draw("\3") -- ends the panel if it's still open
@@ -366,18 +378,22 @@ local function next_prompt()
   if inflight or done or #queue == 0 or os.time() < hold_until then return end
   current = table.remove(queue, 1)
   local h, err = rex.exec.start({ REX, "do", "annotate_add", "--args", "-", "--json" },
-    { stdin = rex.json.encode({ quote = current }) })
+    -- detach: a process started in an event handler is killed (SIGTERM) when
+    -- the handler returns, which would close the prompt before it opens.
+    { stdin = rex.json.encode({ quote = current }), detach = true })
   if not h then
     rex.log("error", "annotate: can't run annotate_add: " .. tostring(err))
     current = nil
     return
   end
+  log("add started", #current .. " bytes")
   inflight = h
   render(true)
 end
 
 local function prompt_done()
   local r = inflight:wait(1)
+  log("add finished", "code=" .. tostring(r and r.code), "stdout=" .. tostring(r and r.stdout), "stderr=" .. tostring(r and r.stderr))
   local ok, res = pcall(rex.json.decode, r and r.stdout or "")
   if ok and type(res) == "table" and res.status == "busy" then
     table.insert(queue, 1, current) -- the palette was in use; ask again soon
@@ -408,6 +424,7 @@ end)
 -- mouse themselves (Claude Code, vim, …) copy with OSC 52: clipboard_written.
 local function on_copy(method)
   return function(ctx, ev)
+    log("event", method, ctx.block_id, "text=" .. tostring(ev.text and #ev.text), "id=" .. tostring(ev.id))
     if done or ctx.block_id == PANEL then return end
     local text = ev.text
     if not text and ev.id then -- large copies come in two steps
@@ -708,7 +725,7 @@ function M.setup(opts)
         token = token, session_id = ctx.session_id, panel = split.block_ids[1], server = ctx.server,
       }))
       local args = rex.json.encode({
-        state = STATE, mode = MODE, token = token, rex = bin, copy = copy_on_stop,
+        state = STATE, mode = MODE, log = DIR .. "/rex-annotate.log", token = token, rex = bin, copy = copy_on_stop,
         session_id = ctx.session_id, panel = split.block_ids[1], hint = table.concat(hint, " · "),
       })
       local argv = { bin }
