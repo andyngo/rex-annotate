@@ -416,8 +416,9 @@ local function start_popup(item)
   return true
 end
 
--- The note file: a blank line to write on, then the selection as # lines,
--- which are dropped when it's read back (like a git commit message).
+-- The note file: the selection as # lines, then a blank line, then the line
+-- the cursor starts on. # lines are dropped when it's read back (like a git
+-- commit message).
 local function start_editor(item)
   notes = notes + 1
   local file = A.note_dir .. "/rex-annotate-note-" .. notes .. ".txt"
@@ -426,12 +427,7 @@ local function start_editor(item)
     log("can't write", file)
     return false
   end
-  local body = {
-    "",
-    "# Write your note above. Lines starting with # are dropped.",
-    "# Save and quit to add it. Quit without writing anything to skip this selection.",
-    "#",
-  }
+  local body = { "# Write your note below. Save and quit to add it; quit without writing to skip.", "#" }
   local lines = H.lines(H.sanitize(item.text))
   for i, l in ipairs(lines) do
     if i > 200 then
@@ -440,11 +436,16 @@ local function start_editor(item)
     end
     body[#body + 1] = "# > " .. l
   end
+  body[#body + 1] = ""
+  body[#body + 1] = ""
   f:write(table.concat(body, "\n"), "\n")
   f:close()
 
   local argv = {}
   for _, a in ipairs(A.editor) do argv[#argv + 1] = a end
+  -- vi-style editors and nano take +LINE: start on the empty last line
+  local name = A.editor_name or ""
+  if name == "nvim" or name == "vim" or name == "vi" or name == "nano" then argv[#argv + 1] = "+" .. #body end
   argv[#argv + 1] = file
   local r, err = rex.session.new_layer{
     session_id = item.session,
