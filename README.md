@@ -63,7 +63,7 @@ Also in the command palette, unbound by default: **Edit a Note** (change or dele
 To give the editor its own key, bind the mode action with an input:
 
 ```lua
-rex.bind("cmd+shift+n", "annotate_mode", { input = "editor" })
+rex.bind("alt+cmd+e", "annotate_mode", { input = "editor" })
 ```
 
 Quotes are cleaned before they're stored: colors and other escape codes are dropped, trailing spaces are cut, and the indent every line shares is removed, so an agent's indented reply pastes flush left.
