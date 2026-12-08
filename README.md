@@ -17,7 +17,7 @@ Say your agent replies:
   Should I update the other 12 tests that use the same pattern?
 ```
 
-You select four sentences and answer each one. `cmd+shift+enter` pastes this into the agent's prompt:
+You select four sentences and answer each one. `alt+cmd+enter` pastes this into the agent's prompt:
 
 ```
 Annotations on the output above:
@@ -49,7 +49,7 @@ rex config reload
 | --- | --- |
 | `cmd+shift+m` | Toggle annotate mode |
 | `cmd+shift+a` | Annotate the copied text |
-| `cmd+shift+enter` | Paste all annotations into the focused pane |
+| `alt+cmd+enter` | Paste all annotations into the focused pane |
 | `cmd+shift+c` | Copy all annotations to the clipboard |
 | `cmd+shift+r` | Review the list, untick any to drop |
 | `cmd+shift+e` | Switch annotate mode between the popup and the editor |
@@ -70,7 +70,7 @@ Quotes are cleaned before they're stored: colors and other escape codes are drop
 
 **Without the mode:** copy some text with `cmd+c`, then press `cmd+shift+a`.
 
-When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. (Programs that don't turn on bracketed paste, such as a bare `sh`, will run each line instead.) Pasting or copying empties the list.
+When you're done, press `alt+cmd+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. (Programs that don't turn on bracketed paste, such as a bare `sh`, will run each line instead.) Pasting or copying empties the list.
 
 Every action is also in the command palette, under **Annotate**.
 
@@ -97,7 +97,7 @@ require("annotate").setup{
   keys = {
     mode = "cmd+shift+m",
     add = "cmd+shift+a",
-    paste = "cmd+shift+enter",
+    paste = "alt+cmd+enter",
     copy = "cmd+shift+c",
     review = "cmd+shift+r",
     edit = false,   -- change or delete one annotation
